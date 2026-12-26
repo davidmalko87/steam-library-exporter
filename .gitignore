@@ -1,5 +1,7 @@
 # Output data
 *.csv
+*.json
+*.log
 
 # Python
 __pycache__/

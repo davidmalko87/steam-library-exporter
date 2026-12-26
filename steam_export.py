@@ -3,6 +3,10 @@ Steam Library Exporter
 ======================
 Exports your Steam library with full metadata to CSV or JSON for analysis.
 
+Author:  David Malko
+Date:    2026-12-25
+Version: see __version__ below
+
 Pulls data from 4 sources:
   - Steam Web API (your library, playtime)
   - Steam Store API (genres, price, metacritic, description)
@@ -19,6 +23,13 @@ Environment variables:
     STEAM_API_KEY   Your Steam Web API key
     STEAM_ID        Your Steam64 ID
 
+Exit codes:
+    0    everything exported
+    1    nothing exported (API key, profile, network, filters or output file)
+    2    exported, but with blank columns after failed lookups, or under another name because
+         the file could not be written; also: wrong arguments
+    130  stopped with Ctrl+C; what was fetched so far is in <name>.partial.<format>
+
 Get your API key:   https://steamcommunity.com/dev/apikey
 Find your Steam64:  https://steamid.io
 Privacy:            Set profile + game details to PUBLIC in Steam settings.
@@ -26,24 +37,36 @@ Privacy:            Set profile + game details to PUBLIC in Steam settings.
 
 import argparse
 import csv
+import getpass
+import io
 import json
+import math
 import os
 import sys
+import tempfile
 import time
+from collections.abc import Callable
 
 import requests
 
-__version__ = "1.1.1"
+__version__ = "1.2.0"
 
 # --- Endpoints ---
 OWNED_GAMES_URL = "https://api.steampowered.com/IPlayerService/GetOwnedGames/v0001/"
 APP_DETAILS_URL = "https://store.steampowered.com/api/appdetails"
-APP_REVIEWS_URL = "https://store.steampowered.com/appreviews/{appid}"
+APP_REVIEWS_URL = "https://api.steampowered.com/IUserReviewsService/GetAppReviews/v1/"
 STEAMSPY_URL = "https://steamspy.com/api.php"
 
 # --- Rate limit delays (seconds) ---
 STORE_DELAY = 1.5
 STEAMSPY_DELAY = 1.0
+
+# --- Retries (seconds; the wait doubles after each failed attempt) ---
+MAX_ATTEMPTS = 4
+RETRY_DELAY = 5.0
+RATE_LIMIT_DELAY = 60.0  # the store counts requests per five minutes, so a short wait is useless
+MAX_RETRY_DELAY = 300.0
+MAX_FAILED_IN_A_ROW = 5  # after that a source counts as down and gets one attempt per game
 
 # --- Sort keys ---
 SORT_OPTIONS = {
@@ -53,6 +76,84 @@ SORT_OPTIONS = {
     "reviews": "total_reviews",
 }
 
+REVIEW_COLUMNS = ("total_positive", "total_negative", "review_score_desc", "total_reviews")
+
+
+# --- Requests ---
+
+
+class LookupFailed(Exception):
+    """A request gave no usable answer, even after the retries."""
+
+
+class Source:
+    """Counts the failed lookups of one metadata source."""
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.failed = 0
+        self.failed_in_a_row = 0
+
+
+def retry_delay(status: int, retry_after: str, attempt: int) -> float:
+    """Seconds to wait before the next attempt; a Retry-After header wins."""
+    if retry_after.strip().isdecimal():
+        return min(float(retry_after), MAX_RETRY_DELAY)
+    first = RATE_LIMIT_DELAY if status == 429 else RETRY_DELAY
+    return min(first * 2 ** (attempt - 1), MAX_RETRY_DELAY)
+
+
+def fetch_json(
+    name: str, url: str, params: dict, attempts: int = MAX_ATTEMPTS, timeout: int = 15,
+) -> dict:
+    """GET a JSON object; rate limits, server errors and lost connections are retried.
+
+    The reason in LookupFailed never quotes an exception of requests or the URL: for GetOwnedGames
+    both contain the API key.
+    """
+    reason = ""
+    for attempt in range(1, attempts + 1):
+        status, retry_after = 0, ""
+        try:
+            resp = requests.get(url, params=params, timeout=timeout)
+            status, retry_after = resp.status_code, resp.headers.get("Retry-After", "")
+            data = resp.json() if status == 200 else None
+        except requests.JSONDecodeError:
+            reason = "the answer is not JSON"
+        except (OSError, ValueError) as exc:  # every other error of requests is one of these
+            # A plain OSError names a missing certificate file (REQUESTS_CA_BUNDLE), never the URL.
+            reason = str(exc) if type(exc) is OSError else type(exc).__name__
+        else:
+            if isinstance(data, dict):
+                return data
+            reason = "unexpected answer" if status == 200 else f"HTTP {status}"
+            if 400 <= status < 500 and status != 429:
+                break
+        if attempt < attempts:
+            wait = retry_delay(status, retry_after, attempt)
+            print(f"  [WAIT] {name}: {reason}, next try in {format_duration(wait)}")
+            time.sleep(wait)
+    raise LookupFailed(reason) from None
+
+
+def as_dict(value: object) -> dict:
+    """The value if it is a JSON object, otherwise an empty dict."""
+    return value if isinstance(value, dict) else {}
+
+
+def lookup(source: Source, fetch: Callable[[int, int], dict], appid: int) -> dict:
+    """Run one metadata lookup; a failure is reported, counted and answered with {}."""
+    attempts = 1 if source.failed_in_a_row >= MAX_FAILED_IN_A_ROW else MAX_ATTEMPTS
+    try:
+        data = fetch(appid, attempts)
+    except LookupFailed as exc:
+        source.failed += 1
+        source.failed_in_a_row += 1
+        print(f"  [WARN] {source.name} lookup failed for {appid}: {exc}")
+        return {}
+    source.failed_in_a_row = 0
+    return data
+
 
 def get_owned_games(api_key: str, steam_id: str) -> list[dict]:
     """Fetch owned games list via Steam Web API."""
@@ -61,17 +162,18 @@ def get_owned_games(api_key: str, steam_id: str) -> list[dict]:
         "steamid": steam_id,
         "include_appinfo": 1,
         "include_played_free_games": 1,
+        # By default Steam leaves out games it lists as "Profile Features Limited".
+        "skip_unvetted_apps": "false",
         "format": "json",
     }
-    resp = requests.get(OWNED_GAMES_URL, params=params, timeout=30)
-
-    if resp.status_code != 200:
-        print(f"[ERROR] GetOwnedGames returned HTTP {resp.status_code}")
-        print(f"        Response: {resp.text[:500]}")
+    try:
+        data = fetch_json("Steam", OWNED_GAMES_URL, params, timeout=30)
+    except LookupFailed as exc:
+        print(f"[ERROR] Could not read the game list from Steam: {exc}")
+        print("        Check the API key, the Steam64 ID (17 digits) and your connection.")
         sys.exit(1)
 
-    data = resp.json().get("response", {})
-    games = data.get("games", [])
+    games = as_dict(data.get("response")).get("games", [])
 
     if not games:
         print("[WARNING] Got empty games list.")
@@ -85,77 +187,47 @@ def get_owned_games(api_key: str, steam_id: str) -> list[dict]:
     return games
 
 
-def get_store_details(appid: int) -> dict:
-    """Fetch genre, price, metacritic, etc. from Steam Store API."""
-    try:
-        resp = requests.get(
-            APP_DETAILS_URL,
-            params={"appids": appid, "l": "english"},
-            timeout=15,
-        )
-        if resp.status_code != 200:
-            return {}
-        result = resp.json()
-        app_data = result.get(str(appid), {})
-        if not app_data.get("success"):
-            return {}
-        return app_data.get("data", {})
-    except Exception as e:
-        print(f"  [WARN] Store API failed for {appid}: {e}")
-        return {}
+def get_store_details(appid: int, attempts: int = MAX_ATTEMPTS) -> dict:
+    """Fetch genre, price, metacritic, etc. from Steam Store API ({} = no store page)."""
+    result = fetch_json("Store", APP_DETAILS_URL, {"appids": appid, "l": "english"}, attempts)
+    app_data = as_dict(result.get(str(appid)))
+    if "success" not in app_data:
+        raise LookupFailed("unexpected answer")
+    return as_dict(app_data.get("data")) if app_data["success"] else {}
 
 
-def get_review_summary(appid: int) -> dict:
-    """Fetch review counts from Steam Reviews API."""
-    try:
-        resp = requests.get(
-            APP_REVIEWS_URL.format(appid=appid),
-            params={
-                "json": 1,
-                "language": "all",
-                "purchase_type": "all",
-                "num_per_page": 0,
-            },
-            timeout=15,
-        )
-        if resp.status_code != 200:
-            return {}
-        data = resp.json().get("query_summary", {})
-        return {
-            "total_positive": data.get("total_positive", ""),
-            "total_negative": data.get("total_negative", ""),
-            "review_score_desc": data.get("review_score_desc", ""),
-            "total_reviews": data.get("total_reviews", ""),
-        }
-    except Exception:
-        return {}
+def get_review_summary(appid: int, attempts: int = MAX_ATTEMPTS) -> dict:
+    """Fetch review counts from Steam Reviews API (blank values = no store page)."""
+    # purchase_type 1 counts every review; the API's default leaves out keys activated on Steam.
+    query = {"appid": appid, "languages": ["all"], "purchase_type": 1, "num_per_page": 1}
+    result = fetch_json("Reviews", APP_REVIEWS_URL, {"input_json": json.dumps(query)}, attempts)
+    if "response" not in result:
+        raise LookupFailed("unexpected answer")
+    summary = as_dict(as_dict(result["response"]).get("query_summary"))
+    return {column: summary.get(column, "") for column in REVIEW_COLUMNS}
 
 
-def get_steamspy_data(appid: int) -> dict:
+def get_steamspy_data(appid: int, attempts: int = MAX_ATTEMPTS) -> dict:
     """Fetch estimated owners, avg playtime, tags from SteamSpy."""
-    try:
-        resp = requests.get(
-            STEAMSPY_URL,
-            params={"request": "appdetails", "appid": appid},
-            timeout=15,
-        )
-        if resp.status_code != 200:
-            return {}
-        data = resp.json()
-        tags = data.get("tags", {})
-        tag_str = ", ".join(tags.keys()) if isinstance(tags, dict) else ""
-        return {
-            "estimated_owners": data.get("owners", ""),
-            "avg_playtime_global": data.get("average_forever", ""),
-            "median_playtime_global": data.get("median_forever", ""),
-            "steamspy_tags": tag_str,
-        }
-    except Exception:
-        return {}
+    data = fetch_json("SteamSpy", STEAMSPY_URL, {"request": "appdetails", "appid": appid}, attempts)
+    return {
+        "estimated_owners": data.get("owners", ""),
+        "avg_playtime_global": data.get("average_forever", ""),
+        "median_playtime_global": data.get("median_forever", ""),
+        "steamspy_tags": ", ".join(as_dict(data.get("tags"))),
+    }
 
 
-def enrich_game(game: dict, use_steamspy: bool = True) -> dict:
-    """Combine all sources into one flat row."""
+def new_sources() -> dict[str, Source]:
+    """Fresh failure counters for one export run."""
+    return {name: Source(name) for name in ("Store", "Reviews", "SteamSpy")}
+
+
+def enrich_game(
+    game: dict, use_steamspy: bool = True, sources: dict[str, Source] | None = None,
+) -> dict:
+    """Combine all sources into one flat row; failed lookups are counted in `sources`."""
+    sources = sources or new_sources()
     appid = game["appid"]
     name = game.get("name", f"Unknown ({appid})")
     playtime_hrs = round(game.get("playtime_forever", 0) / 60, 1)
@@ -169,19 +241,20 @@ def enrich_game(game: dict, use_steamspy: bool = True) -> dict:
     }
 
     # --- Store details ---
-    store = get_store_details(appid)
+    store = lookup(sources["Store"], get_store_details, appid)
     if store:
-        genres = store.get("genres", [])
-        categories = store.get("categories", [])
-        price_data = store.get("price_overview", {})
+        # A field without a value can be missing, null or []: none of them may end the run.
+        genres = store.get("genres") or []
+        categories = store.get("categories") or []
+        price_data = as_dict(store.get("price_overview"))
 
         row["type"] = store.get("type", "")
-        row["developers"] = ", ".join(store.get("developers", []))
-        row["publishers"] = ", ".join(store.get("publishers", []))
+        row["developers"] = ", ".join(store.get("developers") or [])
+        row["publishers"] = ", ".join(store.get("publishers") or [])
         row["genres"] = ", ".join(g["description"] for g in genres)
         row["categories"] = ", ".join(c["description"] for c in categories)
-        row["release_date"] = store.get("release_date", {}).get("date", "")
-        row["metacritic_score"] = store.get("metacritic", {}).get("score", "")
+        row["release_date"] = as_dict(store.get("release_date")).get("date", "")
+        row["metacritic_score"] = as_dict(store.get("metacritic")).get("score", "")
         row["price_current"] = price_data.get("final_formatted", "")
         row["price_initial"] = price_data.get("initial_formatted", "")
         row["is_free"] = store.get("is_free", "")
@@ -198,17 +271,15 @@ def enrich_game(game: dict, use_steamspy: bool = True) -> dict:
     time.sleep(STORE_DELAY)
 
     # --- Reviews ---
-    reviews = get_review_summary(appid)
-    row["total_positive"] = reviews.get("total_positive", "")
-    row["total_negative"] = reviews.get("total_negative", "")
-    row["review_score_desc"] = reviews.get("review_score_desc", "")
-    row["total_reviews"] = reviews.get("total_reviews", "")
+    reviews = lookup(sources["Reviews"], get_review_summary, appid)
+    for column in REVIEW_COLUMNS:
+        row[column] = reviews.get(column, "")
 
     time.sleep(STORE_DELAY)
 
     # --- SteamSpy ---
     if use_steamspy:
-        spy = get_steamspy_data(appid)
+        spy = lookup(sources["SteamSpy"], get_steamspy_data, appid)
         row["estimated_owners"] = spy.get("estimated_owners", "")
         row["avg_playtime_global"] = spy.get("avg_playtime_global", "")
         row["median_playtime_global"] = spy.get("median_playtime_global", "")
@@ -218,13 +289,13 @@ def enrich_game(game: dict, use_steamspy: bool = True) -> dict:
     return row
 
 
-# ── Helpers ──────────────────────────────────────────────────────────
+# --- Helpers ---
 
 
 def format_duration(seconds: float) -> str:
     """Format seconds into a human-readable duration string."""
     if seconds < 60:
-        return f"{seconds:.0f}s"
+        return f"{int(seconds)}s"
     minutes = int(seconds // 60)
     secs = int(seconds % 60)
     if minutes < 60:
@@ -234,17 +305,69 @@ def format_duration(seconds: float) -> str:
     return f"{hours}h {mins:02d}m"
 
 
-def export_rows(rows: list[dict], output: str, fmt: str):
-    """Write rows to the specified output format."""
-    if fmt == "json":
-        with open(output, "w", encoding="utf-8") as f:
-            json.dump(rows, f, indent=2, ensure_ascii=False)
-    else:
-        fieldnames = list(rows[0].keys())
-        with open(output, "w", newline="", encoding="utf-8") as f:
-            writer = csv.DictWriter(f, fieldnames=fieldnames)
-            writer.writeheader()
-            writer.writerows(rows)
+def export_rows(rows: list[dict], output: str, fmt: str) -> None:
+    """Write rows to the specified output format; a failed write leaves the old file as it was."""
+    before = None
+    if os.path.isfile(output):
+        with open(output, "rb") as f:
+            before = f.read()
+    try:
+        # errors="replace": half an emoji in one title must not cost the whole export.
+        if fmt == "json":
+            with open(output, "w", encoding="utf-8", errors="replace") as f:
+                json.dump(rows, f, indent=2, ensure_ascii=False)
+        else:
+            fieldnames = list(rows[0].keys())
+            with open(output, "w", newline="", encoding="utf-8", errors="replace") as f:
+                writer = csv.DictWriter(f, fieldnames=fieldnames)
+                writer.writeheader()
+                writer.writerows(rows)
+    except BaseException:
+        # Full disk or Ctrl+C: half a file must neither replace the last export nor pass for one.
+        if before is not None:
+            with open(output, "wb") as f:
+                f.write(before)
+        elif os.path.isfile(output):
+            os.remove(output)
+        raise
+
+
+def check_output(path: str) -> None:
+    """Stop before the slow part if the export could not be written at the end."""
+    existed = os.path.exists(path) or os.path.islink(path)  # a link may lead to a new file
+    try:
+        with open(path, "a", encoding="utf-8"):
+            pass
+    except OSError as exc:
+        print(f"[ERROR] Cannot write to {path}: {exc.strerror}")
+        print("        Close it if another program has it open, or choose another --output.")
+        sys.exit(1)
+    if not existed:
+        os.remove(path)
+
+
+def save_rows(rows: list[dict], output: str, fmt: str) -> str:
+    """Write the rows and return the path used.
+
+    Fetching them took minutes or hours, so a file that got locked meanwhile (Excel) must not
+    cost the result: it then goes next to the target, or to the temp folder, under a new name.
+    """
+    root, ext = os.path.splitext(output)
+    spare = f"{root}.{time.strftime('%Y%m%d_%H%M%S')}{ext}"
+    paths = [output, spare]
+    try:
+        paths.append(os.path.join(tempfile.gettempdir(), os.path.basename(spare)))
+    except FileNotFoundError:
+        pass  # a read-only container may have no temp folder at all; the target can still be fine
+    for path in paths:
+        try:
+            export_rows(rows, path, fmt)
+        except OSError as exc:
+            print(f"[WARN] Cannot write to {path}: {exc.strerror}")
+        else:
+            return path
+    print("[ERROR] The export could not be saved anywhere.")
+    sys.exit(1)
 
 
 def sort_rows(rows: list[dict], sort_key: str) -> list[dict]:
@@ -252,16 +375,16 @@ def sort_rows(rows: list[dict], sort_key: str) -> list[dict]:
     field = SORT_OPTIONS.get(sort_key, "playtime_hours")
     reverse = sort_key != "name"
 
-    def sort_val(row):
+    def sort_val(row: dict) -> object:
         val = row.get(field, "")
-        if val == "":
-            return -1 if reverse else ""
-        return val
+        if not reverse:
+            return str(val).casefold(), str(val)
+        return val if isinstance(val, (int, float)) else -1
 
     return sorted(rows, key=sort_val, reverse=reverse)
 
 
-def print_summary(rows: list[dict]):
+def print_summary(rows: list[dict]) -> None:
     """Print summary statistics after export."""
     total_playtime = sum(r.get("playtime_hours", 0) for r in rows)
     played = [r for r in rows if r.get("playtime_hours", 0) > 0]
@@ -282,9 +405,9 @@ def print_summary(rows: list[dict]):
     ]
     avg_meta = round(sum(scores) / len(scores), 1) if scores else "N/A"
 
-    print(f"\n{'─' * 50}")
+    print(f"\n{'-' * 50}")
     print(" Export Summary")
-    print(f"{'─' * 50}")
+    print(f"{'-' * 50}")
     print(f"  Total games exported : {len(rows)}")
     print(f"  Played               : {len(played)}")
     print(f"  Unplayed             : {unplayed}")
@@ -295,10 +418,10 @@ def print_summary(rows: list[dict]):
     if top_genres:
         genre_str = ", ".join(f"{g} ({c})" for g, c in top_genres)
         print(f"  Top genres           : {genre_str}")
-    print(f"{'─' * 50}")
+    print(f"{'-' * 50}")
 
 
-# ── Interactive mode ─────────────────────────────────────────────────
+# --- Interactive mode ---
 
 
 def prompt_choice(prompt: str, options: list[str], default: str) -> str:
@@ -318,10 +441,9 @@ def prompt_int(prompt: str, default: int) -> int:
         val = input(f"  {prompt} ({default}): ").strip()
         if not val:
             return default
-        try:
+        if val.isdecimal():
             return int(val)
-        except ValueError:
-            print("    Please enter a number.")
+        print("    Please enter a whole number, 0 or more.")
 
 
 def prompt_string(prompt: str, default: str = "", required: bool = False) -> str:
@@ -339,10 +461,40 @@ def prompt_string(prompt: str, default: str = "", required: bool = False) -> str
         return default
 
 
+def prompt_secret(prompt: str) -> str:
+    """Prompt for a required value without echoing it."""
+    # Without a real terminal (Git Bash, a pipe) getpass would hang or complain. Windows calls the
+    # null device a terminal, too; unlike a real one it is seekable.
+    null_device = os.name == "nt" and sys.stdin.seekable()
+    ask = getpass.getpass if sys.stdin.isatty() and not null_device else input
+    while True:
+        val = ask(f"  {prompt}: ").strip()
+        # In a classic Windows console getpass gets Ctrl+V as a character, not as a paste.
+        if val and val.isprintable():
+            return val
+        print("    This field is required. If Ctrl+V does not paste, try a right-click.")
+
+
+def confirm(prompt: str) -> bool:
+    """Ask a yes/no question; Enter means yes, anything unclear is asked again."""
+    while True:
+        val = input(f"  {prompt} [Y/n]: ").strip().lower()
+        if val in ("", "y", "yes"):
+            return True
+        if val in ("n", "no"):
+            return False
+        print("    Please answer y or n.")
+
+
+def describe_secret(value: str) -> str:
+    """Enough of a key to recognise it, never enough to use it."""
+    return f"****{value[-4:]}" if len(value) >= 16 else f"{len(value)} characters"
+
+
 def interactive_mode() -> dict:
     """Run the interactive menu when no CLI args are provided."""
     print(f"\n{'=' * 55}")
-    print(f"  Steam Library Exporter v{__version__} — Interactive Mode")
+    print(f"  Steam Library Exporter v{__version__} - Interactive Mode")
     print(f"{'=' * 55}")
     print()
     print("  No arguments detected. Starting guided setup.")
@@ -353,28 +505,26 @@ def interactive_mode() -> dict:
     env_key = os.environ.get("STEAM_API_KEY", "")
     env_id = os.environ.get("STEAM_ID", "")
 
-    print("─── Credentials ───────────────────────────────────")
+    print("--- Credentials -----------------------------------")
     if env_key:
-        masked = env_key[:4] + "****" + env_key[-4:]
-        print(f"  Found STEAM_API_KEY in environment: {masked}")
-        use_env = input("  Use this key? [Y/n]: ").strip().lower()
-        api_key = env_key if use_env != "n" else prompt_string("Steam API Key", required=True)
+        print(f"  Found STEAM_API_KEY in environment: {describe_secret(env_key)}")
+        api_key = env_key if confirm("Use this key?") else prompt_secret("Steam API Key")
     else:
         print("  Get your key at: https://steamcommunity.com/dev/apikey")
-        api_key = prompt_string("Steam API Key", required=True)
+        api_key = prompt_secret("Steam API Key")
 
     print()
     if env_id:
         print(f"  Found STEAM_ID in environment: {env_id}")
-        use_env = input("  Use this ID? [Y/n]: ").strip().lower()
-        steam_id = env_id if use_env != "n" else prompt_string("Steam64 ID", required=True)
+        use_env = confirm("Use this ID?")
+        steam_id = env_id if use_env else prompt_string("Steam64 ID", required=True)
     else:
         print("  Find yours at: https://steamid.io")
         steam_id = prompt_string("Steam64 ID (17-digit number)", required=True)
 
     # --- Export Options ---
     print()
-    print("─── Export Options ────────────────────────────────")
+    print("--- Export Options --------------------------------")
     fmt = prompt_choice("Export format", ["csv", "json"], "csv")
     sort_by = prompt_choice(
         "Sort by", ["playtime", "name", "metacritic", "reviews"], "playtime",
@@ -388,7 +538,7 @@ def interactive_mode() -> dict:
 
     # --- Confirm ---
     print()
-    print("─── Review ────────────────────────────────────────")
+    print("--- Review ----------------------------------------")
     print(f"  Format      : {fmt.upper()}")
     print(f"  Sort        : {sort_by}")
     if min_playtime:
@@ -403,8 +553,7 @@ def interactive_mode() -> dict:
     print(f"  Output      : {output}")
     print()
 
-    confirm = input("  Proceed? [Y/n]: ").strip().lower()
-    if confirm == "n":
+    if not confirm("Proceed?"):
         print("\n  Export cancelled.")
         sys.exit(0)
 
@@ -420,14 +569,18 @@ def interactive_mode() -> dict:
     }
 
 
-# ── Export pipeline ──────────────────────────────────────────────────
+# --- Export pipeline ---
 
 
-def run_export(cfg: dict):
-    """Run the export pipeline with the given configuration."""
+def run_export(cfg: dict) -> int:
+    """Run the export pipeline with the given configuration and return the exit code."""
     print(f"\n{'=' * 55}")
     print(" Steam Library Exporter")
     print(f"{'=' * 55}\n")
+
+    dry_run = cfg.get("dry_run", False)
+    if not dry_run:
+        check_output(cfg["output"])
 
     games = get_owned_games(cfg["key"], cfg["steamid"])
     games.sort(key=lambda g: g.get("playtime_forever", 0), reverse=True)
@@ -446,24 +599,39 @@ def run_export(cfg: dict):
             f"playtime (removed {skipped}).\n"
         )
 
+    use_steamspy = not cfg["no_steamspy"]
+    if dry_run:
+        per_game = 2 * STORE_DELAY + (STEAMSPY_DELAY if use_steamspy else 0)
+        print(f"[DRY RUN] {len(games)} games would be exported to {cfg['output']} in about "
+              f"{format_duration(per_game * len(games))}. Nothing was written.")
+        return 0
+
     rows: list[dict] = []
     total = len(games)
     export_start = time.time()
+    sources = new_sources()
+    interrupted = False
 
-    for i, game in enumerate(games, 1):
-        name = game.get("name", game["appid"])
-        elapsed = time.time() - export_start
-        if i > 1:
-            avg_per_game = elapsed / (i - 1)
-            remaining = avg_per_game * (total - i + 1)
-            eta_str = f" | elapsed {format_duration(elapsed)}, ETA ~{format_duration(remaining)}"
-        else:
-            eta_str = ""
-        print(f"  [{i}/{total}] {name}...{eta_str}")
-        row = enrich_game(game, use_steamspy=not cfg["no_steamspy"])
-        rows.append(row)
+    try:
+        for i, game in enumerate(games, 1):
+            name = game.get("name", game["appid"])
+            elapsed = time.time() - export_start
+            if i > 1:
+                avg_per_game = elapsed / (i - 1)
+                remaining = avg_per_game * (total - i + 1)
+                eta_str = (f" | elapsed {format_duration(elapsed)}, "
+                           f"ETA ~{format_duration(remaining)}")
+            else:
+                eta_str = ""
+            print(f"  [{i}/{total}] {name}...{eta_str}")
+            rows.append(enrich_game(game, use_steamspy, sources))
+    except KeyboardInterrupt:
+        print(f"\n[INFO] Stopped with Ctrl+C after {len(rows)} of {total} games.")
+        interrupted = True
 
     if not rows:
+        if interrupted:
+            return 130
         print("[ERROR] No data to write.")
         sys.exit(1)
 
@@ -474,7 +642,12 @@ def run_export(cfg: dict):
 
     fmt = cfg.get("format", "csv")
     output = cfg["output"]
-    export_rows(rows, output, fmt)
+    if interrupted:
+        # An unfinished export must not replace a complete one.
+        root, ext = os.path.splitext(output)
+        output = f"{root}.partial{ext}"
+    wanted = output
+    output = save_rows(rows, wanted, fmt)
 
     total_time = time.time() - export_start
     print(f"\n[DONE] Exported {len(rows)} games -> {output} ({format_duration(total_time)})")
@@ -485,16 +658,55 @@ def run_export(cfg: dict):
 
     print_summary(rows)
 
+    failed = ", ".join(f"{s.name} {s.failed}" for s in sources.values() if s.failed)
+    if failed:
+        print(f"[WARN] Failed lookups left blank columns: {failed}. Run the export again later.")
+    if interrupted:
+        return 130
+    return 2 if failed or output != wanted else 0
 
-# ── CLI entry point ──────────────────────────────────────────────────
+
+# --- CLI entry point ---
 
 
-def main():
+def non_negative_int(text: str) -> int:
+    """argparse type: a whole number, 0 or more."""
+    if not text.isdecimal():
+        raise argparse.ArgumentTypeError(f"must be a whole number, 0 or more: {text!r}")
+    return int(text)
+
+
+def non_negative_float(text: str) -> float:
+    """argparse type: a number, 0 or more."""
+    try:
+        value = float(text)
+    except ValueError:
+        value = -1.0
+    if not math.isfinite(value) or value < 0:
+        raise argparse.ArgumentTypeError(f"must be a number, 0 or more: {text!r}")
+    return value
+
+
+def main() -> int:
+    """Command-line entry point; returns the exit code."""
+    try:
+        return run_command_line()
+    except KeyboardInterrupt:
+        # At a prompt or during the library request, whose traceback could show the API key.
+        print("\n[INFO] Stopped with Ctrl+C.")
+        return 130
+
+
+def run_command_line() -> int:
+    """Read the arguments, or ask for them, and run the export."""
+    # Redirected output on Windows cannot hold every game title: print '?' instead of crashing.
+    for stream in (sys.stdout, sys.stderr):
+        if isinstance(stream, io.TextIOWrapper):
+            stream.reconfigure(errors="replace")
+
     # Interactive mode when run with no arguments
     if len(sys.argv) == 1:
-        cfg = interactive_mode()
-        run_export(cfg)
-        return
+        return run_export(interactive_mode())
 
     parser = argparse.ArgumentParser(
         description="Export Steam library to CSV or JSON",
@@ -525,7 +737,7 @@ def main():
         help="Sort order (default: playtime descending)",
     )
     parser.add_argument(
-        "--min-playtime", type=float, default=0,
+        "--min-playtime", type=non_negative_float, default=0,
         help="Minimum playtime in hours to include a game (default: 0 = all)",
     )
     parser.add_argument(
@@ -533,8 +745,12 @@ def main():
         help="Skip SteamSpy API calls (faster export)",
     )
     parser.add_argument(
-        "--limit", type=int, default=0,
+        "--limit", type=non_negative_int, default=0,
         help="Export only top N games by playtime (0 = all)",
+    )
+    parser.add_argument(
+        "--dry-run", action="store_true",
+        help="Read the library and apply the filters, then stop: no metadata, no file",
     )
     parser.add_argument(
         "--version", action="version",
@@ -559,9 +775,10 @@ def main():
         "min_playtime": args.min_playtime,
         "limit": args.limit,
         "no_steamspy": args.no_steamspy,
+        "dry_run": args.dry_run,
     }
-    run_export(cfg)
+    return run_export(cfg)
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

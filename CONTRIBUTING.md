@@ -24,7 +24,7 @@ This project uses **[Semantic Versioning 2.0.0](https://semver.org/)** (`MAJOR.M
 2. `pyproject.toml` — set `version` under `[project]` to the same value (this is the version PyPI publishes).
 3. `CHANGELOG.md` — add a new `## [X.Y.Z] — YYYY-MM-DD` section above the insertion-point comment.
 
-Pull requests that change behaviour without updating all three files will not be merged.
+Pull requests that change behaviour without updating all three files will not be merged; the test suite checks that they agree.
 
 ### Changelog entry format
 
@@ -55,12 +55,12 @@ Omit sections that don't apply.
    ```bash
    python -m venv .venv
    source .venv/bin/activate      # Windows: .venv\Scripts\activate
-   pip install -e .
+   pip install -e ".[dev]"
    ```
-3. Make changes and run the linter CI uses before committing:
+3. Make changes and run what CI runs before committing (the tests are offline and need no API key):
    ```bash
-   pip install ruff
    ruff check .
+   pytest -q
    ```
 4. Bump the version in `steam_export.py` and `pyproject.toml` and add a `CHANGELOG.md` entry.
 5. Push your branch and open a Pull Request against `main`.

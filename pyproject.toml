@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "steam-library-exporter"
-version = "1.1.1"
+version = "1.2.0"
 description = "Export your full Steam game library to CSV or JSON with rich metadata from four APIs"
 readme = "README.md"
 license = "MIT"
@@ -22,6 +22,8 @@ classifiers = [
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
     "Topic :: Games/Entertainment",
     "Topic :: Utilities",
 ]
@@ -32,8 +34,23 @@ Repository = "https://github.com/davidmalko87/steam-library-exporter"
 Changelog = "https://github.com/davidmalko87/steam-library-exporter/blob/main/CHANGELOG.md"
 "Bug Tracker" = "https://github.com/davidmalko87/steam-library-exporter/issues"
 
+[project.optional-dependencies]
+dev = ["pytest>=8.0", "ruff"]
+
 [project.scripts]
 steam-export = "steam_export:main"
 
 [tool.setuptools]
 py-modules = ["steam_export"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+# Named here, because the defaults change between ruff releases.
+select = ["E4", "E7", "E9", "F"]
