@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.2.0] — 2026-12-26
+
+### Fixed
+- **The four review columns were empty for every game**, without any message. Valve has switched off the endpoint they came
+  from (announced for 22 October 2026); they now come from its successor, `IUserReviewsService/GetAppReviews`. Exports made
+  with 1.1.1 or earlier since then are worth running again.
+- **A failed connection printed the Steam API key** as part of the error message. If you shared such output (an issue, a CI log),
+  [create a new key](https://steamcommunity.com/dev/apikey).
+- **Failed lookups went unnoticed**: a rate limit or a server error left blank columns and the run still ended with `[DONE]` and
+  exit code 0. Lookups are now repeated (`Retry-After` is honoured), failures are reported, and the exit code is 2.
+- An export no longer gets lost at the very end because the output file is open in Excel or its folder does not exist: the path
+  is checked before the first request, and if the file gets locked meanwhile, the export is saved under a name with a
+  timestamp and the exit code is 2.
+- A full disk no longer destroys the previous export, and an empty (`null`) field in a store answer no longer ends the run.
+- Ctrl+C keeps the games fetched so far, in `steam_library.partial.csv`. The previous export stays as it is. The exit code is 130.
+- On Windows the tool crashed when its output was redirected or piped, as in `steam-export ... > run.log`.
+- Games that Steam lists as "Profile Features Limited" were missing from the library.
+- Interactive mode: `no` was taken for yes, the key preview showed 8 characters of the key, and a typed key was visible
+  (in Git Bash it still is).
+- `--sort name` ignores upper and lower case; negative numbers for `--limit` and `--min-playtime` are refused.
+
+### Added
+- `--dry-run` shows how many games would be exported and how long that takes, without fetching metadata or writing a file.
+- An offline test suite, which CI runs on Python 3.10 to 3.15.
+
+---
+
 ## [1.1.1] — 2026-10-18
 
 ### Changed

@@ -35,6 +35,8 @@ This tool pulls playtime, genres, prices, reviews, Metacritic scores, community 
 | Export summary | Prints total playtime, played/unplayed counts, top genres, and avg Metacritic |
 | Optional SteamSpy | Skip with `--no-steamspy` to cut export time by ~25% (drops the 4 SteamSpy columns) |
 | Partial export | Use `--limit N` to test with a small batch before running the full library |
+| Dry run | `--dry-run` checks your credentials and filters and estimates the duration, without writing anything |
+| Handles rate limits | Waits and retries when an API is busy, and tells you when columns had to stay blank |
 | Custom output path | Override the default filename with `--output` |
 | Cross-platform | Runs on Windows, macOS, and Linux wherever Python 3.10+ is installed |
 
@@ -73,7 +75,7 @@ pip install -r requirements.txt
 python steam_export.py --help                      # same flags as steam-export
 ```
 
-> **Where files live:** No config or `.env` file is read — credentials come only from `--key` / `--steamid`, the interactive prompts, or the `STEAM_API_KEY` / `STEAM_ID` environment variables set in your shell. The export is written to the folder you run `steam-export` from as `steam_library.csv` (or `steam_library.json`) unless you pass `--output PATH` or enter another name in interactive mode; nothing else is written, and progress goes to the terminal only. A clone behaves the same way.
+> **Where files live:** No config or `.env` file is read — credentials come only from `--key` / `--steamid`, the interactive prompts, or the `STEAM_API_KEY` / `STEAM_ID` environment variables set in your shell. The export is written to the folder you run `steam-export` from as `steam_library.csv` (or `steam_library.json`) unless you pass `--output PATH` or enter another name in interactive mode; progress goes to the terminal only. Two exceptions keep a long run from being lost: Ctrl+C saves what was fetched so far as `steam_library.partial.csv`, and if the file is locked at the end (open in Excel), the export goes next to it under a name with a timestamp, or to the temp folder if that fails, too. A clone behaves the same way.
 
 ### 2. Configure
 
@@ -100,6 +102,9 @@ From a clone, use `python steam_export.py` in place of `steam-export` — the fl
 **CLI — export with flags:**
 
 ```bash
+# Check credentials and filters without exporting anything
+steam-export --key YOUR_API_KEY --steamid YOUR_STEAM64_ID --dry-run
+
 # Quick test — top 5 games by playtime
 steam-export --key YOUR_API_KEY --steamid YOUR_STEAM64_ID --limit 5
 
@@ -151,6 +156,7 @@ steam-export --format csv
 | `--min-playtime N` | No | `0` (all) | Minimum playtime in hours to include a game |
 | `--no-steamspy` | No | off | Skip SteamSpy API calls (faster export; the 4 SteamSpy columns are omitted) |
 | `--limit N` | No | `0` (all) | Export only the top N games by playtime |
+| `--dry-run` | No | off | Read the library and apply the filters, then stop: no metadata, no file |
 | `--version` | No | — | Print version and exit |
 
 *\* Not required if the corresponding environment variable is set.*
@@ -161,6 +167,15 @@ steam-export --format csv
 |---|---|
 | `STEAM_API_KEY` | `--key` |
 | `STEAM_ID` | `--steamid` |
+
+### Exit Codes
+
+| Code | Meaning |
+|---|---|
+| `0` | Everything exported (or a dry run) |
+| `1` | Nothing exported: API key, private profile, network, output file, or no game passes the filters |
+| `2` | Exported, but some lookups failed and left blank columns, or the file could not be written and the export has another name; also wrong arguments |
+| `130` | Stopped with Ctrl+C |
 
 ---
 
@@ -200,6 +215,8 @@ steam-library-exporter/
 │   │   └── publish.yml  # Publishes to PyPI when a v* tag is pushed
 │   ├── dependabot.yml
 │   └── PULL_REQUEST_TEMPLATE.md
+├── tests/
+│   └── test_steam_export.py  # Offline test suite
 ├── steam_export.py      # CLI entry point and all logic
 ├── pyproject.toml       # Packaging metadata, steam-export console script
 ├── requirements.txt     # Python dependencies
@@ -214,11 +231,10 @@ steam-library-exporter/
 
 ## Known Limitations
 
-- **Rate limits**: Steam Store API requires ~1.5 s between requests. A 200-game library takes roughly 13 minutes.
+- **Rate limits**: Steam Store API requires ~1.5 s between requests. A 200-game library takes roughly 13 minutes, longer when an API answers "too many requests" and the tool has to wait.
 - **Private profiles**: The tool cannot read libraries set to Private in Steam Privacy Settings.
 - **Free-to-play games**: Some F2P titles may lack price data in the Store API response.
 - **SteamSpy accuracy**: Estimated ownership ranges are approximate (SteamSpy infers data, Steam does not publish it).
-- **SteamSpy playtime**: SteamSpy currently returns `0` for average and median playtime, so `avg_playtime_global` and `median_playtime_global` are always `0`.
 - **Excel and special characters**: The CSV is UTF-8 without a BOM. Double-clicking it in Excel on Windows can garble characters such as ™, ® or non-Latin titles; import it via **Data → From Text/CSV** with UTF-8 selected instead.
 - **No incremental export**: The script always fetches and writes the full library from scratch.
 
